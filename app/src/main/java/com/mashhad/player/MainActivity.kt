@@ -125,8 +125,7 @@ class MainActivity : ComponentActivity() {
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { if (!locked) top.visibility = it })
         val stage = FrameLayout(this).apply {
             addView(view)
-            addView(top, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
-        }
+            addView(this@MainActivity.top, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
         list = ListView(this)
         list.setOnItemClickListener { _, _, i, _ -> play(i) }
         list.setOnItemLongClickListener { _, _, i, _ ->
