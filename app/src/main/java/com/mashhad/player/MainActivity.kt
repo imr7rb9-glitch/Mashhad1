@@ -22,6 +22,10 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.util.Size
 import java.util.concurrent.Executors
+import android.content.ContentUris
+import android.content.pm.PackageManager
+import android.provider.MediaStore
+import androidx.activity.addCallback
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +36,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+
+data class Video(val uri: Uri, val name: String, val folder: String)
 
 @OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
@@ -44,6 +50,14 @@ class MainActivity : ComponentActivity() {
     private var currentId: String? = null
     private lateinit var top: LinearLayout
     private lateinit var lock: Button
+    private lateinit var stage: FrameLayout
+    private var all = listOf<Video>()
+    private var shown = listOf<Uri>()
+    private var folders = listOf<String>()
+    private val names = HashMap<Uri, String>()
+    private var tab = 0
+    private var folder: String? = null
+    private var query = ""
     private var locked = false
     private val handler = Handler(Looper.getMainLooper())
     private val sleep = Runnable { player.pause() }
@@ -101,10 +115,32 @@ class MainActivity : ComponentActivity() {
         view.player = player
         gestures()
 
-        bar = LinearLayout(this).apply {
-            addView(button("فتح فيديو") { pickVideos.launch(arrayOf("video/*")) })
+        val search = SearchView(this).apply {
+            queryHint = "بحث عن فيديو"
+            setIconifiedByDefault(false)
+            setOnQueryTextListener(object : SearchView.OnQueryTextListener {
+                override fun onQueryTextSubmit(text: String?) = true
+                override fun onQueryTextChange(text: String?): Boolean {
+                    query = text.orEmpty()
+                    if (::list.isInitialized) render()
+                    return true
+                }
+            })
+        }
+        val tabs = LinearLayout(this)
+        listOf("الكل", "المجلدات", "المفضلة", "الأخيرة").forEachIndexed { i, label ->
+            tabs.addView(button(label) { tab = i; folder = null; render() })
+        }
+        val actions = LinearLayout(this).apply {
+            addView(button("فتح ملف") { pickVideos.launch(arrayOf("video/*")) })
             addView(button("فتح مجلد") { pickFolder.launch(null) })
             addView(button("رابط") { askUrl() })
+        }
+        bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(search)
+            addView(tabs)
+            addView(actions)
         }
         lock = small("🔓") {
             locked = !locked
@@ -123,22 +159,40 @@ class MainActivity : ComponentActivity() {
             addView(small("⋮") { menu() })
         }
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { if (!locked) top.visibility = it })
-        val stage = FrameLayout(this).apply {
+        stage = FrameLayout(this).apply {
             addView(view)
             addView(this@MainActivity.top, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
         }
         list = ListView(this)
-        list.setOnItemClickListener { _, _, i, _ -> play(i) }
+        list.setOnItemClickListener { _, _, i, _ ->
+            if (tab == 1 && folder == null) {
+                folder = folders[i]
+                render()
+            } else {
+                uris.clear()
+                uris.addAll(shown)
+                player.setMediaItems(uris.map(::item))
+                refresh()
+                play(i)
+            }
+        }
         list.setOnItemLongClickListener { _, _, i, _ ->
-            AlertDialog.Builder(this).setMessage("إزالة من القائمة؟")
-                .setPositiveButton("إزالة") { _, _ -> uris.removeAt(i); player.removeMediaItem(i); refresh() }
-                .setNegativeButton("إلغاء", null).show()
+            if (i < shown.size) {
+                val id = shown[i].toString()
+                val favorites = saved("favorites").toMutableList()
+                val added = !favorites.remove(id)
+                if (added) favorites.add(id)
+                prefs.edit().putString("favorites", favorites.joinToString("\n")).apply()
+                toast(if (added) "انضاف للمفضلة" else "انشال من المفضلة")
+                render()
+            }
             true
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
             addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+            stage.visibility = View.GONE
             addView(bar)
             addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         })
@@ -150,6 +204,24 @@ class MainActivity : ComponentActivity() {
         refresh()
         open(intent)
         applyOrientation(resources.configuration)
+        onBackPressedDispatcher.addCallback(this) {
+            if (stage.visibility == View.VISIBLE && !locked) {
+                savePosition()
+                player.pause()
+                stage.visibility = View.GONE
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                applyOrientation(resources.configuration)
+                render()
+            } else if (folder != null) {
+                folder = null
+                render()
+            } else if (!locked) {
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+                isEnabled = true
+            }
+        }
+        if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) askPermission.launch(permission)
     }
 
     private val listener = object : Player.Listener {
@@ -157,6 +229,7 @@ class MainActivity : ComponentActivity() {
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
                 if (item?.mediaId == currentId) return
                 currentId = item?.mediaId
+                remember(currentId)
                 val saved = prefs.getLong("pos:$currentId", 0)
                 if (saved > 5000) player.seekTo(saved)
             }
@@ -197,29 +270,85 @@ class MainActivity : ComponentActivity() {
         savePosition()
         val saved = prefs.getLong("pos:${uris[i]}", 0)
         currentId = uris[i].toString()
+        remember(currentId)
+        stage.visibility = View.VISIBLE
+        applyOrientation(resources.configuration)
         player.seekTo(i, saved)
         player.prepare()
         player.play()
     }
 
-    private fun name(uri: Uri): String = runCatching {
+    private fun name(uri: Uri): String = names[uri] ?: runCatching {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         }
     }.getOrNull() ?: uri.lastPathSegment ?: "فيديو"
 
     private fun refresh() {
-        list.adapter = VideoAdapter()
         prefs.edit().putString("list", uris.joinToString("\n")).apply()
+        render()
+    }
+
+    private val permission = if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_VIDEO"
+        else "android.permission.READ_EXTERNAL_STORAGE"
+    private val askPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) load() else toast("اسمح بالوصول للفيديوهات من إعدادات التطبيق")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) load()
+    }
+
+    private fun load() {
+        worker.execute {
+            val found = mutableListOf<Video>()
+            val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            runCatching {
+                contentResolver.query(base, arrayOf("_id", "_display_name", "bucket_display_name"), null, null, "date_added DESC")?.use {
+                    while (it.moveToNext()) found.add(
+                        Video(ContentUris.withAppendedId(base, it.getLong(0)), it.getString(1) ?: "فيديو", it.getString(2) ?: "أخرى")
+                    )
+                }
+            }
+            runOnUiThread {
+                all = found
+                found.forEach { names[it.uri] = it.name }
+                render()
+            }
+        }
+    }
+
+    private fun saved(key: String) = prefs.getString(key, "")!!.split("\n").filter { it.isNotEmpty() }
+
+    private fun remember(id: String?) {
+        if (id == null) return
+        val recent = listOf(id) + saved("recent").filter { it != id }
+        prefs.edit().putString("recent", recent.take(30).joinToString("\n")).apply()
+    }
+
+    private fun render() {
+        folders = all.map { it.folder }.distinct().sorted()
+        val found = when (tab) {
+            1 -> all.filter { it.folder == folder }.map { it.uri }
+            2 -> saved("favorites").map(Uri::parse)
+            3 -> saved("recent").map(Uri::parse)
+            else -> all.map { it.uri }
+        }
+        shown = found.filter { query.isEmpty() || name(it).contains(query, true) }
+        list.adapter = if (tab == 1 && folder == null) {
+            val rows = folders.map { f -> "📁  $f (${all.count { it.folder == f }})" }
+            ArrayAdapter(this, android.R.layout.simple_list_item_1, rows)
+        } else VideoAdapter()
     }
 
     private val worker = Executors.newSingleThreadExecutor()
     private val thumbs = mutableMapOf<Uri, Bitmap>()
 
-    private inner class VideoAdapter : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, uris.map(::name)) {
+    private inner class VideoAdapter : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, shown.map(::name)) {
         override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
             val row = super.getView(position, convert, parent) as TextView
-            val uri = uris[position]
+            val uri = shown[position]
             row.tag = uri
             row.compoundDrawablePadding = 24
             fun show(bitmap: Bitmap?) {
@@ -388,7 +517,7 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     private fun applyOrientation(config: Configuration, inPip: Boolean = isInPictureInPictureMode) {
-        val full = inPip || config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val full = inPip || (config.orientation == Configuration.ORIENTATION_LANDSCAPE && stage.visibility == View.VISIBLE)
         bar.visibility = if (full) View.GONE else View.VISIBLE
         list.visibility = bar.visibility
         window.decorView.systemUiVisibility = if (full)
