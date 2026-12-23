@@ -26,6 +26,8 @@ import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.provider.MediaStore
 import androidx.activity.addCallback
+import androidx.activity.result.IntentSenderRequest
+import android.util.LruCache
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,14 +39,14 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 
-data class Video(val uri: Uri, val name: String, val folder: String)
+data class Video(val uri: Uri, val name: String, val folder: String, val date: Long = 0, val size: Long = 0, val duration: Long = 0)
 
 @OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
     private lateinit var player: ExoPlayer
     private lateinit var view: PlayerView
     private lateinit var bar: LinearLayout
-    private lateinit var list: ListView
+    private lateinit var list: GridView
     private val uris = mutableListOf<Uri>()
     private val prefs by lazy { getSharedPreferences("mashhad", MODE_PRIVATE) }
     private var currentId: String? = null
@@ -131,16 +133,37 @@ class MainActivity : ComponentActivity() {
         listOf("الكل", "المجلدات", "المفضلة", "الأخيرة").forEachIndexed { i, label ->
             tabs.addView(button(label) { tab = i; folder = null; render() })
         }
+        val heading = TextView(this).apply {
+            text = "مشهد"
+            textSize = 26f
+            setTextColor(Color.WHITE)
+            setPadding(32, 24, 32, 8)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
         val actions = LinearLayout(this).apply {
-            addView(button("فتح ملف") { pickVideos.launch(arrayOf("video/*")) })
-            addView(button("فتح مجلد") { pickFolder.launch(null) })
-            addView(button("رابط") { askUrl() })
+            addView(heading)
+            addView(small("▦") {
+                val grid = !prefs.getBoolean("grid", true)
+                prefs.edit().putBoolean("grid", grid).apply()
+                list.numColumns = if (grid) 3 else 1
+                render()
+            })
+            addView(small("⇅") { filters() })
+            addView(small("＋") {
+                choose(arrayOf("فتح ملف", "فتح مجلد", "رابط")) {
+                    when (it) {
+                        0 -> pickVideos.launch(arrayOf("video/*"))
+                        1 -> pickFolder.launch(null)
+                        else -> askUrl()
+                    }
+                }
+            })
         }
         bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            addView(actions)
             addView(search)
             addView(tabs)
-            addView(actions)
         }
         lock = small("🔓") {
             locked = !locked
@@ -163,7 +186,10 @@ class MainActivity : ComponentActivity() {
             addView(view)
             addView(this@MainActivity.top, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
         }
-        list = ListView(this)
+        list = GridView(this)
+        list.numColumns = if (prefs.getBoolean("grid", true)) 3 else 1
+        list.horizontalSpacing = 6
+        list.verticalSpacing = 6
         list.setOnItemClickListener { _, _, i, _ ->
             if (tab == 1 && folder == null) {
                 folder = folders[i]
@@ -177,20 +203,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         list.setOnItemLongClickListener { _, _, i, _ ->
-            if (i < shown.size) {
-                val id = shown[i].toString()
-                val favorites = saved("favorites").toMutableList()
-                val added = !favorites.remove(id)
-                if (added) favorites.add(id)
-                prefs.edit().putString("favorites", favorites.joinToString("\n")).apply()
-                toast(if (added) "انضاف للمفضلة" else "انشال من المفضلة")
-                render()
-            }
+            if (i < shown.size) actionsFor(shown[i])
             true
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
+            setBackgroundColor(Color.rgb(16, 16, 20))
             addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
             stage.visibility = View.GONE
             addView(bar)
@@ -305,14 +324,16 @@ class MainActivity : ComponentActivity() {
             val found = mutableListOf<Video>()
             val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             runCatching {
-                contentResolver.query(base, arrayOf("_id", "_display_name", "bucket_display_name"), null, null, "date_added DESC")?.use {
-                    while (it.moveToNext()) found.add(
-                        Video(ContentUris.withAppendedId(base, it.getLong(0)), it.getString(1) ?: "فيديو", it.getString(2) ?: "أخرى")
-                    )
+                contentResolver.query(base, arrayOf("_id", "_display_name", "bucket_display_name", "date_added", "_size", "duration"), null, null, null)?.use {
+                    while (it.moveToNext()) found.add(Video(
+                        ContentUris.withAppendedId(base, it.getLong(0)), it.getString(1) ?: "فيديو",
+                        it.getString(2) ?: "أخرى", it.getLong(3), it.getLong(4), it.getLong(5)
+                    ))
                 }
             }
             runOnUiThread {
                 all = found
+                info = found.associateBy { it.uri }
                 found.forEach { names[it.uri] = it.name }
                 render()
             }
@@ -335,36 +356,122 @@ class MainActivity : ComponentActivity() {
             3 -> saved("recent").map(Uri::parse)
             else -> all.map { it.uri }
         }
-        shown = found.filter { query.isEmpty() || name(it).contains(query, true) }
+        val order = prefs.getInt("sort", 0)
+        val length = prefs.getInt("length", 0)
+        val matching = found.filter {
+            val ms = info[it]?.duration ?: 0L
+            (query.isEmpty() || name(it).contains(query, true)) && when (length) {
+                1 -> ms < 60_000
+                2 -> ms in 60_000..600_000
+                3 -> ms > 600_000
+                else -> true
+            }
+        }
+        shown = if (tab == 3) matching else when (order) {
+            1 -> matching.sortedBy { info[it]?.date ?: 0L }
+            2 -> matching.sortedBy { name(it).lowercase() }
+            3 -> matching.sortedByDescending { info[it]?.size ?: 0L }
+            4 -> matching.sortedByDescending { info[it]?.duration ?: 0L }
+            else -> matching.sortedByDescending { info[it]?.date ?: 0L }
+        }
         list.adapter = if (tab == 1 && folder == null) {
+            list.numColumns = 1
             val rows = folders.map { f -> "📁  $f (${all.count { it.folder == f }})" }
             ArrayAdapter(this, android.R.layout.simple_list_item_1, rows)
-        } else VideoAdapter()
+        } else {
+            list.numColumns = if (prefs.getBoolean("grid", true)) 3 else 1
+            VideoAdapter()
+        }
     }
 
     private val worker = Executors.newSingleThreadExecutor()
-    private val thumbs = mutableMapOf<Uri, Bitmap>()
+    private var info = mapOf<Uri, Video>()
+    private val thumbs = LruCache<Uri, Bitmap>(120)
 
-    private inner class VideoAdapter : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, shown.map(::name)) {
+    private inner class VideoAdapter : BaseAdapter() {
+        override fun getCount() = shown.size
+        override fun getItem(position: Int) = shown[position]
+        override fun getItemId(position: Int) = position.toLong()
+
         override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
-            val row = super.getView(position, convert, parent) as TextView
+            val grid = prefs.getBoolean("grid", true)
             val uri = shown[position]
-            row.tag = uri
-            row.compoundDrawablePadding = 24
-            fun show(bitmap: Bitmap?) {
-                val image = bitmap?.let { BitmapDrawable(resources, it) } ?: ColorDrawable(Color.DKGRAY)
-                image.setBounds(0, 0, 192, 108)
-                row.setCompoundDrawablesRelative(image, null, null, null)
-            }
-            show(thumbs[uri])
-            if (uri !in thumbs && Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") worker.execute {
-                val bitmap = runCatching { contentResolver.loadThumbnail(uri, Size(192, 108), null) }.getOrNull()
+            val video = info[uri]
+            val side = resources.displayMetrics.widthPixels / 3
+            val image = ImageView(this@MainActivity)
+            image.scaleType = ImageView.ScaleType.CENTER_CROP
+            image.setBackgroundColor(Color.rgb(40, 40, 48))
+            image.tag = uri
+            val seconds = (video?.duration ?: 0L) / 1000
+            val time = "%d:%02d".format(seconds / 60, seconds % 60)
+            val label = TextView(this@MainActivity)
+            label.setTextColor(Color.WHITE)
+            thumbs.get(uri)?.let { image.setImageBitmap(it) }
+            if (thumbs.get(uri) == null && Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") worker.execute {
+                val bitmap = runCatching { contentResolver.loadThumbnail(uri, Size(360, 360), null) }.getOrNull()
                 if (bitmap != null) runOnUiThread {
-                    thumbs[uri] = bitmap
-                    if (row.tag == uri) show(bitmap)
+                    thumbs.put(uri, bitmap)
+                    if (image.tag == uri) image.setImageBitmap(bitmap)
                 }
             }
+            if (grid) {
+                val cell = FrameLayout(this@MainActivity)
+                cell.addView(image, FrameLayout.LayoutParams(-1, side))
+                label.text = time
+                label.textSize = 12f
+                label.setShadowLayer(6f, 0f, 0f, Color.BLACK)
+                label.setPadding(10, 0, 10, 6)
+                cell.addView(label, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.LEFT))
+                return cell
+            }
+            val row = LinearLayout(this@MainActivity)
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(16, 8, 16, 8)
+            row.addView(image, LinearLayout.LayoutParams(side, side * 9 / 16))
+            label.text = "${name(uri)}\n$time  •  ${(video?.size ?: 0L) / 1_000_000} MB"
+            label.maxLines = 3
+            label.setPadding(24, 0, 24, 0)
+            row.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
             return row
+        }
+    }
+
+    private fun filters() {
+        choose(arrayOf("ترتيب حسب", "تصفية حسب المدة")) { which ->
+            if (which == 0) choose(arrayOf("الأحدث", "الأقدم", "الاسم", "الحجم", "المدة")) {
+                prefs.edit().putInt("sort", it).apply()
+                render()
+            } else choose(arrayOf("كل المدد", "أقل من دقيقة", "1 إلى 10 دقايق", "أكتر من 10 دقايق")) {
+                prefs.edit().putInt("length", it).apply()
+                render()
+            }
+        }
+    }
+
+    private val askDelete = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { load() }
+
+    private fun actionsFor(uri: Uri) {
+        choose(arrayOf("مفضلة (إضافة / إزالة)", "قص", "حذف الصوت", "تدوير 90°", "مشاركة", "حذف")) {
+            when (it) {
+                0 -> {
+                    val favorites = saved("favorites").toMutableList()
+                    if (!favorites.remove(uri.toString())) favorites.add(uri.toString())
+                    prefs.edit().putString("favorites", favorites.joinToString("\n")).apply()
+                    render()
+                }
+                1 -> trimDialog(uri) { load() }
+                2 -> export(uri, 0, 0, true, 0f) { load() }
+                3 -> export(uri, 0, 0, false, 270f) { load() }
+                4 -> {
+                    val send = Intent(Intent.ACTION_SEND).setType("video/*")
+                        .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    startActivity(Intent.createChooser(send, "مشاركة"))
+                }
+                5 -> if (Build.VERSION.SDK_INT >= 30 && info.containsKey(uri)) {
+                    val request = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+                    askDelete.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                } else say("الحذف متاح لفيديوهات الجهاز على أندرويد 11 وأحدث")
+            }
         }
     }
 
