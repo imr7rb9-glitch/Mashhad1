@@ -121,7 +121,7 @@ class MainActivity : ComponentActivity() {
             setOnQueryTextListener(object : SearchView.OnQueryTextListener {
                 override fun onQueryTextSubmit(text: String?) = true
                 override fun onQueryTextChange(text: String?): Boolean {
-                    query = text.orEmpty()
+                    this@MainActivity.query = text.orEmpty()
                     if (::list.isInitialized) render()
                     return true
                 }
