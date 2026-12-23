@@ -126,6 +126,7 @@ class MainActivity : ComponentActivity() {
         val stage = FrameLayout(this).apply {
             addView(view)
             addView(this@MainActivity.top, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT))
+        }
         list = ListView(this)
         list.setOnItemClickListener { _, _, i, _ -> play(i) }
         list.setOnItemLongClickListener { _, _, i, _ ->
@@ -256,10 +257,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toast(text: String) {
-        hint?.cancel()
-        hint = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
+        lastToast?.cancel()
+        lastToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
     }
-    private var hint: Toast? = null
+    private var lastToast: Toast? = null
 
     private fun menu() {
         val items = arrayOf("ملف ترجمة", "حجم الترجمة", "مؤقت النوم", "ملء / احتواء", "نافذة عائمة", "تشغيل بالخلفية")
